@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "app": "keystonejs",
+  "theme": "small product team workspace (examples/usecase-roles)",
+  "requirements": {
+    "admin-user": {
+      "status": "present",
+      "evidence": "onConnect (keystone.ts) seeds User 'admin' / Admin123! with all-7-permission 'Admin Role'; deploy + verify prove login and session."
+    },
+    "contributor-role": {
+      "status": "present",
+      "evidence": "Seed creates 'Contributor' (canCreateTodos + canUseAdminUI only) held by Marcus Webb; verify asserts flag combo and that Marcus sees exactly his 3 todos."
+    },
+    "manager-role": {
+      "status": "present",
+      "evidence": "Seed creates 'Manager' (canCreateTodos, canManageAllTodos, canSeeOtherPeople, canUseAdminUI) held by Priya Nair."
+    },
+    "viewer-role": {
+      "status": "present",
+      "evidence": "Seed creates 'Viewer' (canUseAdminUI only) held by Elena Sato."
+    },
+    "assigned-todos": {
+      "status": "present",
+      "evidence": "10 todos with fixed labels assigned across 4 users: Priya 3, Marcus 3, Elena 2, admin 2; verify counts via User.tasks."
+    },
+    "permission-checkbox-oracle": {
+      "status": "present",
+      "evidence": "4 roles give distinct on/off combos across the 7 permission checkboxes; verify asserts each role's full flag tuple and end-to-end restricted visibility."
+    },
+    "todo-edge-cases": {
+      "status": "present",
+      "evidence": "One 140-char long-label todo, 2 complete, 1 private (admin-owned so admin sees all 10). Truly unassigned todos are impossible via the API (schema hook force-assigns the creator) - documented in seed docs."
+    },
+    "deterministic-counts": {
+      "status": "present",
+      "evidence": "Reset + deploy + seed run twice; verify (counts, exact name sets, flag tuples) passed clean both times; re-seed on populated DB exits 0 without duplicating. No timestamps seeded (schema has none)."
+    }
+  }
+}

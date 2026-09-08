@@ -1,0 +1,62 @@
+# =============================================================================
+# KeystoneJS (examples/usecase-roles) — tester-env source build
+#
+# Upstream ships no Dockerfile; this one is authored for tester-env at commit
+# 01b795e185a2c2194376694096bf1e540d057446 (@keystone-6/core 8.1.0 batch).
+#
+# Node 24 LTS for the pnpm 11 / Prisma 7 / Next 16 catalog (upstream CI runs
+# node 26; 24 LTS is the supported floor for the workspace @types/node ^24).
+# python3/make/g++ are needed because better-sqlite3 compiles a native module
+# (node-gyp) on install.
+#
+# Dependency caching: the `manifests` stage reduces the context to package.json
+# files + lockfile + workspace config, and strips the root `postinstall`
+# script (upstream's postinstall = `preconstruct dev && pnpm -r check`, which
+# would run `keystone postinstall` in all 66 examples and fail on missing
+# sources/deps). With postinstall gone, the cached install layer runs dep
+# build scripts normally — better-sqlite3 compiles HERE, so scenario mutations
+# (which only touch examples/usecase-roles/*.ts, copied after this layer)
+# rebuild without recompiling or re-downloading anything.
+#
+# After the full source copy: a second --ignore-scripts install relinks
+# workspace bin symlinks (they could not be created in the manifests-only
+# layer because packages/core/bin/cli.js was missing), then `pnpm run build`
+# (preconstruct build) produces the workspace package dists — CI parity.
+# =============================================================================
+
+FROM node:24-bookworm AS manifests
+WORKDIR /ctx
+COPY . /ctx
+RUN find /ctx -type f ! -name 'package.json' ! -name '.npmrc' -delete \
+ && node -e "const fs=require('fs');const p='/ctx/package.json';const j=JSON.parse(fs.readFileSync(p,'utf8'));delete j.scripts.postinstall;fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n')"
+COPY pnpm-lock.yaml pnpm-workspace.yaml /ctx/
+
+FROM node:24-bookworm
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 make g++ \
+ && rm -rf /var/lib/apt/lists/* \
+ && npm install -g pnpm@11.21.0
+
+WORKDIR /app
+
+# ---- dependency layer (cached across source mutations) ----------------------
+COPY --from=manifests /ctx/ ./
+RUN --mount=type=cache,id=pnpm-keystonejs-store,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile \
+      --filter @keystone-6/example-usecase-roles... --filter @keystone-6/mono-repo \
+ && node -e "require('/app/examples/usecase-roles/node_modules/better-sqlite3')"
+
+# ---- source layer (rebuilt on mutation patches) ------------------------------
+COPY . .
+RUN pnpm install --frozen-lockfile --ignore-scripts \
+      --filter @keystone-6/example-usecase-roles... --filter @keystone-6/mono-repo \
+ && pnpm run build
+
+WORKDIR /app/examples/usecase-roles
+ENV NODE_ENV=development \
+    HOST=0.0.0.0 \
+    PORT=3000
+# `keystone dev` (dev mode, acceptable per deployment spec): generates
+# artifacts, prisma client, pushes schema, seeds admin via onConnect, and
+# serves Admin UI + GraphQL on a single express server on this port.
+CMD ["pnpm", "exec", "keystone", "dev"]

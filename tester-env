@@ -1,0 +1,482 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# keystonejs (examples/usecase-roles) - Tester Environment CLI
+# Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
+# Commands: deploy, seed, verify, reset, stop, logs, status, help
+
+RUN_ID="default"
+PORT="8111"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Ownership labels for scripts/docker-sandbox gc (same scheme as apps/gitea):
+# tester-env.project on every resource, app/scenario/run_id alongside.
+TESTER_ENV_PROJECT="${TESTER_ENV_PROJECT:-tester-env}"
+TESTER_ENV_APP="${TESTER_ENV_APP:-keystonejs}"
+TESTER_ENV_SCENARIO="${TESTER_ENV_SCENARIO:-manual}"
+
+refresh_names() {
+    local suffix=""
+    if [[ "${RUN_ID}" != "default" ]]; then
+        suffix="-${RUN_ID}"
+    fi
+    COMPOSE_PROJECT="tester-env-keystonejs${suffix}"
+    # IMAGE_TAG set by scripts/rl-env to a content-addressed tag so identical
+    # (baseline, patch-set) combos share an image. Manual invocations get :dev.
+    IMAGE_NAME="${IMAGE_TAG:-tester-env-keystonejs:dev}"
+    # Exported for docker-compose.tester-env.yml label interpolation.
+    TESTER_ENV_RUN_ID="${TESTER_ENV_RUN_ID:-${RUN_ID}}"
+    # Deterministic distinct subnet per run-id (default Docker address pools
+    # are exhausted on this host). keystonejs owns 10.181.60-99.x, disjoint
+    # from kener 10.181.20-59.x, beszel 10.180.183-252.x, swetrix 10.181.5.x.
+    if [[ "${RUN_ID}" == "default" ]]; then
+        KEYSTONEJS_SUBNET="${KEYSTONEJS_SUBNET:-10.181.60.0/24}"
+    else
+        local sum=0 i c
+        for ((i=0; i<${#RUN_ID}; i++)); do
+            c=$(printf '%d' "'${RUN_ID:$i:1}"); sum=$((sum + c))
+        done
+        KEYSTONEJS_SUBNET="${KEYSTONEJS_SUBNET:-10.181.$((60 + sum % 40)).0/24}"
+    fi
+    export IMAGE_NAME PORT KEYSTONEJS_SUBNET COMPOSE_PROJECT TESTER_ENV_PROJECT TESTER_ENV_APP TESTER_ENV_SCENARIO TESTER_ENV_RUN_ID
+}
+
+compose() {
+    docker compose -p "${COMPOSE_PROJECT}" -f "${SCRIPT_DIR}/docker-compose.tester-env.yml" "$@"
+}
+
+base_url() {
+    echo "http://localhost:${PORT}"
+}
+
+# Deterministic admin seeded by onConnect (examples/usecase-roles/keystone.ts):
+# identity field is User.name -> login identity 'admin' (not an email).
+ADMIN_USER="admin"
+ADMIN_PASSWORD="Admin123!"
+
+gql() {
+    # POST the Keystone GraphQL endpoint; $1 = query, -b jar / -c jar optional
+    local jar_args=()
+    if [[ -n "${JAR:-}" ]]; then jar_args=(-b "${JAR}" -c "${JAR}"); fi
+    curl -s -X POST "$(base_url)/api/graphql" \
+        -H 'Content-Type: application/json' \
+        "${jar_args[@]}" -d "{\"query\": $(jq -Rn --arg q "$1" '$q')}"
+}
+
+wait_signin() {
+    # /signin is served by Next dev; first compile can take minutes on a cold
+    # volume (keystone dev also generates artifacts + prisma client at boot).
+    local i
+    for i in $(seq 1 300); do
+        local code
+        code=$(curl -s -o /dev/null -w '%{http_code}' "$(base_url)/signin" 2>/dev/null || true)
+        if [[ "${code}" == "200" ]]; then
+            echo "==> /signin returned 200 after ${i}s."
+            return 0
+        fi
+        sleep 1
+    done
+    echo "Error: /signin did not return 200 within 300s." >&2
+    return 1
+}
+
+verify_login() {
+    # Prove the seeded admin can authenticate: GraphQL mutation returns
+    # sessionToken + item.name; then authenticatedItem echoes the session.
+    local tmp
+    tmp="$(mktemp "${TMPDIR:-/tmp}/keystone-login-jar.XXXXXX")"
+    local resp
+    resp=$(JAR="${tmp}" gql 'mutation { authenticateUserWithPassword(name: "admin", password: "Admin123!") { __typename ... on UserAuthenticationWithPasswordSuccess { sessionToken item { id name } } ... on UserAuthenticationWithPasswordFailure { message } } }')
+    if ! echo "${resp}" | grep -q '"__typename":"UserAuthenticationWithPasswordSuccess"'; then
+        echo "Error: admin login failed. Got: ${resp:0:300}" >&2
+        rm -f "${tmp}"
+        return 1
+    fi
+    echo "==> Admin login OK (UserAuthenticationWithPasswordSuccess, session token issued)."
+    local whoami
+    whoami=$(JAR="${tmp}" gql 'query { authenticatedItem { __typename ... on User { id name } } }')
+    if ! echo "${whoami}" | grep -q '"name":"admin"'; then
+        echo "Error: session cookie did not resolve to admin. Got: ${whoami:0:300}" >&2
+        rm -f "${tmp}"
+        return 1
+    fi
+    echo "==> Session cookie valid: authenticatedItem -> admin."
+    rm -f "${tmp}"
+}
+
+cmd_deploy() {
+    echo "==> Building image from source (${SCRIPT_DIR}) as ${IMAGE_NAME}..."
+    compose build
+
+    echo "==> Starting compose project ${COMPOSE_PROJECT} on host port ${PORT}..."
+    compose up -d --wait --wait-timeout 600
+
+    echo "==> Waiting for signin page (Next dev first compile)..."
+    wait_signin
+
+    local page_code
+    page_code=$(curl -s -o /dev/null -w '%{http_code}' "$(base_url)/signin")
+    if [[ "${page_code}" != "200" ]]; then
+        echo "Error: /signin returned HTTP ${page_code}." >&2
+        return 1
+    fi
+    echo "==> Signin page OK (HTTP 200)."
+
+    verify_login
+
+    echo "==> Deployment complete. Admin UI at $(base_url)/"
+    echo "==> Login with ${ADMIN_USER} / ${ADMIN_PASSWORD} (identity field: User.name)"
+}
+
+require_running() {
+    if [[ "$(compose ps --status running --format '{{.Name}}' 2>/dev/null | grep -c keystone)" -lt 1 ]]; then
+        echo "Error: keystonejs container is not running. Run './tester-env deploy' first."
+        exit 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Seed / verify helpers
+# ---------------------------------------------------------------------------
+
+login_as() {
+    # $1 = identity (User.name), $2 = password -> prints session jar path
+    local identity="$1" password="$2"
+    local jar resp
+    jar="$(mktemp "${TMPDIR:-/tmp}/keystone-jar.XXXXXX")"
+    resp=$(JAR="${jar}" gql "mutation { authenticateUserWithPassword(name: \"${identity}\", password: \"${password}\") { __typename ... on UserAuthenticationWithPasswordFailure { message } } }")
+    if ! grep -q 'UserAuthenticationWithPasswordSuccess' <<<"${resp}"; then
+        echo "Error: login as '${identity}' failed: ${resp:0:300}" >&2
+        rm -f "${jar}"
+        exit 1
+    fi
+    printf '%s' "${jar}"
+}
+
+gql_expect_ok() {
+    # $1 = label; GraphQL response on stdin, passed through on stdout, exits on errors
+    local label="$1" resp
+    resp="$(cat)"
+    if [[ "$(jq '(.errors // []) | length' <<<"${resp}")" != "0" ]]; then
+        echo "Error: ${label} failed:" >&2
+        jq -r '.errors[].message' <<<"${resp}" >&2
+        exit 1
+    fi
+    printf '%s' "${resp}"
+}
+
+cmd_seed() {
+    # Deterministic seed: small product team. 4 roles (Admin Role from
+    # onConnect + Manager / Contributor / Viewer), 4 users (admin, Priya
+    # Nair, Marcus Webb, Elena Sato), 10 todos assigned across all users.
+    # Created via the admin GraphQL session so access control is exercised.
+    require_running
+    (
+        local jar
+        jar="$(login_as "${ADMIN_USER}" "${ADMIN_PASSWORD}")"
+        trap 'rm -f "${jar}"' EXIT
+
+        # Idempotency guard: any data beyond the onConnect admin means the DB
+        # already has content (seeded or manual) -> never duplicate.
+        local state nusers ntodos
+        state=$(JAR="${jar}" gql '{ users { id } todos { id } }')
+        nusers=$(jq '.data.users | length' <<<"${state}")
+        ntodos=$(jq '.data.todos | length' <<<"${state}")
+        if (( nusers > 1 || ntodos > 0 )); then
+            echo "==> Seed data already present (${nusers} users, ${ntodos} todos). Nothing to do."
+            echo "==> For a fresh deterministic seed: ./tester-env reset && ./tester-env deploy && ./tester-env seed"
+            return 0
+        fi
+
+        echo "==> Creating roles (Admin Role already exists from onConnect)..."
+        local roles
+        roles=$(JAR="${jar}" gql 'mutation {
+            manager:     createRole(data: { name: "Manager",     canCreateTodos: true, canManageAllTodos: true, canSeeOtherPeople: true, canUseAdminUI: true }) { id }
+            contributor: createRole(data: { name: "Contributor", canCreateTodos: true, canUseAdminUI: true }) { id }
+            viewer:      createRole(data: { name: "Viewer",      canUseAdminUI: true }) { id }
+        }' | gql_expect_ok "create roles")
+        local rid_manager rid_contributor rid_viewer
+        rid_manager=$(jq -r '.data.manager.id' <<<"${roles}")
+        rid_contributor=$(jq -r '.data.contributor.id' <<<"${roles}")
+        rid_viewer=$(jq -r '.data.viewer.id' <<<"${roles}")
+
+        echo "==> Creating users (Priya Nair / Marcus Webb / Elena Sato)..."
+        local users
+        users=$(JAR="${jar}" gql "mutation {
+            priya:  createUser(data: { name: \"Priya Nair\",  password: \"Priya123!\",  role: { connect: { id: \"${rid_manager}\" } } }) { id }
+            marcus: createUser(data: { name: \"Marcus Webb\", password: \"Marcus123!\", role: { connect: { id: \"${rid_contributor}\" } } }) { id }
+            elena:  createUser(data: { name: \"Elena Sato\",  password: \"Elena123!\",  role: { connect: { id: \"${rid_viewer}\" } } }) { id }
+        }" | gql_expect_ok "create users")
+        local uid_priya uid_marcus uid_elena
+        uid_priya=$(jq -r '.data.priya.id' <<<"${users}")
+        uid_marcus=$(jq -r '.data.marcus.id' <<<"${users}")
+        uid_elena=$(jq -r '.data.elena.id' <<<"${users}")
+
+        echo "==> Creating 10 todos assigned across admin, Priya, Marcus, Elena..."
+        # Note: the schema's assignedTo hook force-assigns any todo created
+        # through a session to its creator when assignedTo is omitted, so a
+        # truly unassigned todo is impossible via the API; the long-label and
+        # private/complete todos are the realistic edge cases instead.
+        JAR="${jar}" gql "mutation {
+            t01: createTodo(data: { label: \"Checkout API fix\", assignedTo: { connect: { name: \"Marcus Webb\" } } }) { id }
+            t02: createTodo(data: { label: \"Q2 Launch Plan review\", isComplete: true, assignedTo: { connect: { id: \"${uid_priya}\" } } }) { id }
+            t03: createTodo(data: { label: \"Design review: onboarding flow\", assignedTo: { connect: { id: \"${uid_elena}\" } } }) { id }
+            t04: createTodo(data: { label: \"Migrate billing service to PostgreSQL 17\", assignedTo: { connect: { id: \"${uid_priya}\" } } }) { id }
+            t05: createTodo(data: { label: \"Fix flaky checkout e2e test in CI\", assignedTo: { connect: { id: \"${uid_marcus}\" } } }) { id }
+            t06: createTodo(data: { label: \"Draft customer survey for beta feedback\", assignedTo: { connect: { id: \"${uid_elena}\" } } }) { id }
+            t07: createTodo(data: { label: \"Update dependency matrix and security audit\", assignedTo: { connect: { name: \"admin\" } } }) { id }
+            t08: createTodo(data: { label: \"Prepare release notes for v2.4.0\", isPrivate: true, assignedTo: { connect: { name: \"admin\" } } }) { id }
+            t09: createTodo(data: { label: \"Instrument checkout funnel with usage metrics\", isComplete: true, assignedTo: { connect: { id: \"${uid_marcus}\" } } }) { id }
+            t10: createTodo(data: { label: \"Quarterly infrastructure cost review and right-sizing proposal for compute, storage, and CDN usage across all regional deployments\", assignedTo: { connect: { id: \"${uid_priya}\" } } }) { id }
+        }" | gql_expect_ok "create todos" > /dev/null
+
+        echo "==> Seed complete: 4 users, 4 roles, 10 todos."
+        echo "    Roles: Admin Role (all 7 permissions), Manager, Contributor, Viewer"
+        echo "    Users: admin, Priya Nair (Manager), Marcus Webb (Contributor), Elena Sato (Viewer)"
+        echo "    Todos: 3 Priya / 3 Marcus / 2 Elena / 2 admin; 2 complete, 1 private, 1 long-label"
+    )
+}
+
+cmd_verify() {
+    # Asserts the seeded state through the same GraphQL API the Admin UI uses.
+    # Stable facts: counts, exact names, permission-flag combos, task counts,
+    # restricted-view enforcement, and absence of pre-seed smoke data.
+    require_running
+    (
+        local failures=()
+        check_eq() {
+            local desc="$1" expected="$2" actual="$3"
+            if [[ "${expected}" == "${actual}" ]]; then
+                echo "  ok: ${desc} = ${actual}"
+            else
+                echo "  FAIL: ${desc}: expected '${expected}', got '${actual}'" >&2
+                failures+=("${desc}: expected '${expected}', got '${actual}'")
+            fi
+        }
+        check_contains() {
+            local desc="$1" needle="$2" haystack="$3"
+            if [[ "${haystack}" == *"${needle}"* ]]; then
+                echo "  ok: ${desc}"
+            else
+                echo "  FAIL: ${desc}: '${needle}' missing" >&2
+                failures+=("${desc}: '${needle}' missing")
+            fi
+        }
+        check_absent() {
+            local desc="$1" needle="$2" haystack="$3"
+            if [[ "${haystack}" != *"${needle}"* ]]; then
+                echo "  ok: ${desc}"
+            else
+                echo "  FAIL: ${desc}: '${needle}' unexpectedly present" >&2
+                failures+=("${desc}: '${needle}' unexpectedly present")
+            fi
+        }
+        role_flags() { # role name -> 7 permission booleans as CSV
+            jq -r --arg r "$1" '.data.roles[] | select(.name == $r)
+                | [.canCreateTodos, .canManageAllTodos, .canSeeOtherPeople, .canEditOtherPeople, .canManagePeople, .canManageRoles, .canUseAdminUI]
+                | map(tostring) | join(",")'
+        }
+        user_task_count() { # user name -> number of assigned todos
+            jq -r --arg u "$1" '.data.users[] | select(.name == $u) | .tasks | length'
+        }
+
+        echo "==> Verifying seeded state at $(base_url)..."
+
+        local jar
+        jar="$(login_as "${ADMIN_USER}" "${ADMIN_PASSWORD}")"
+        trap 'rm -f "${jar}"' EXIT
+
+        local users roles todos
+        users=$(JAR="${jar}" gql '{ users { name tasks { label } } }')
+        roles=$(JAR="${jar}" gql '{ roles { name canCreateTodos canManageAllTodos canSeeOtherPeople canEditOtherPeople canManagePeople canManageRoles canUseAdminUI } }')
+        todos=$(JAR="${jar}" gql '{ todos { label } }')
+
+        check_eq "user count" "4" "$(jq '.data.users | length' <<<"${users}")"
+        check_eq "user names" "Elena Sato|Marcus Webb|Priya Nair|admin" "$(jq -r '.data.users | map(.name) | sort | join("|")' <<<"${users}")"
+        check_eq "role count" "4" "$(jq '.data.roles | length' <<<"${roles}")"
+        check_eq "role names" "Admin Role|Contributor|Manager|Viewer" "$(jq -r '.data.roles | map(.name) | sort | join("|")' <<<"${roles}")"
+
+        check_eq "todos visible to admin" "10" "$(jq '.data.todos | length' <<<"${todos}")"
+        check_absent "no pre-seed 'Smoke test todo' survived reset" "Smoke test todo" "$(jq -r '.data.todos | map(.label) | join("|")' <<<"${todos}")"
+        local labels
+        labels=$(jq -r '.data.todos | map(.label) | join("|")' <<<"${todos}")
+        check_contains "todo label present" "Checkout API fix" "${labels}"
+        check_contains "todo label present" "Q2 Launch Plan review" "${labels}"
+        check_contains "long-label todo present" "Quarterly infrastructure cost review and right-sizing proposal for compute, storage, and CDN usage across all regional deployments" "${labels}"
+
+        check_eq "Admin Role permissions (all 7 true)" "true,true,true,true,true,true,true" "$(role_flags "Admin Role" <<<"${roles}")"
+        check_eq "Contributor permissions (create todos + admin UI only)" "true,false,false,false,false,false,true" "$(role_flags "Contributor" <<<"${roles}")"
+        check_eq "Manager permissions (manage todos, not people/roles)" "true,true,true,false,false,false,true" "$(role_flags "Manager" <<<"${roles}")"
+        check_eq "Viewer permissions (admin UI only)" "false,false,false,false,false,false,true" "$(role_flags "Viewer" <<<"${roles}")"
+
+        check_eq "admin task count" "2" "$(user_task_count "admin" <<<"${users}")"
+        check_eq "Priya Nair task count" "3" "$(user_task_count "Priya Nair" <<<"${users}")"
+        check_eq "Marcus Webb task count" "3" "$(user_task_count "Marcus Webb" <<<"${users}")"
+        check_eq "Elena Sato task count" "2" "$(user_task_count "Elena Sato" <<<"${users}")"
+
+        # Permission oracle end-to-end: Contributor sees only his own todos.
+        local jar_m mtodos
+        jar_m="$(login_as "Marcus Webb" "Marcus123!")"
+        mtodos=$(JAR="${jar_m}" gql '{ todos { label } }')
+        rm -f "${jar_m}"
+        check_eq "Marcus Webb visible todos (restricted role sees only own)" \
+            "Checkout API fix|Fix flaky checkout e2e test in CI|Instrument checkout funnel with usage metrics" \
+            "$(jq -r '.data.todos | map(.label) | sort | join("|")' <<<"${mtodos}")"
+
+        if (( ${#failures[@]} > 0 )); then
+            echo "==> VERIFY FAILED: ${#failures[@]} check(s) failed:" >&2
+            local f
+            for f in "${failures[@]}"; do echo "  - ${f}" >&2; done
+            exit 1
+        fi
+        echo "==> VERIFY PASSED: all seeded-state checks hold."
+    )
+}
+
+cmd_reset() {
+    echo "==> Resetting environment (containers + volumes; image ${IMAGE_NAME} preserved)..."
+    compose down -v --remove-orphans
+    echo "==> Reset complete. Run './tester-env deploy' to start fresh (admin re-seeded by onConnect)."
+}
+
+cmd_stop() {
+    echo "==> Stopping containers (data preserved)..."
+    compose stop
+    echo "==> Stopped."
+}
+
+cmd_logs() {
+    compose logs -f --tail=200
+}
+
+cmd_status() {
+    echo "Compose project: ${COMPOSE_PROJECT}"
+    echo "Image: ${IMAGE_NAME}"
+    if compose ps --status running --format '{{.Name}}' 2>/dev/null | grep -q keystone; then
+        echo "Status: RUNNING"
+        echo "URL: $(base_url)"
+        echo "Container: $(compose ps --format '{{.Name}} {{.Image}}' | grep keystone | head -1)"
+        if curl -sf -o /dev/null "$(base_url)/signin"; then
+            echo "Health: ok (/signin 200)"
+        else
+            echo "Health: degraded or unreachable"
+        fi
+        echo "Credentials: ${ADMIN_USER} / ${ADMIN_PASSWORD} (identity field: User.name)"
+    else
+        echo "Status: NOT RUNNING"
+    fi
+}
+
+cmd_help() {
+    cat <<'EOF'
+keystonejs (examples/usecase-roles) - Tester Environment CLI
+
+Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
+
+Commands:
+  deploy    Build image from source, start app, wait for health, verify admin login (admin / Admin123!)
+  seed      Populate deterministic seed data via GraphQL (4 roles, 4 users, 10 todos)
+  verify    Assert seeded state (counts, names, role permissions, restricted views)
+  reset     Stop and remove containers + volumes (image preserved)
+  stop      Stop containers (preserves data)
+  logs      Tail container logs
+  status    Show container status, URL, health, credentials
+  help      Show this help message
+
+Options:
+  --run-id <id>   Isolate compose project/volumes/network for parallel runs. Default: default
+  --port <port>   Host port to bind to container port 3000. Default: 8111
+
+Typical workflow:
+  ./tester-env deploy    # Build, start, verify seeded admin login
+  ./tester-env seed      # Populate deterministic data (4 roles, 4 users, 10 todos)
+  ./tester-env verify    # Check seeded state (exit 0 only when all checks hold)
+  ./tester-env reset     # Clean slate (fresh DB; admin re-seeded by onConnect on next boot)
+
+Details:
+  - Compose: single keystone service (source build via Dockerfile.tester-env,
+    node:24-bookworm + pnpm 11.21.0, better-sqlite3 native compile).
+  - App: upstream example examples/usecase-roles @ commit
+    01b795e185a2c2194376694096bf1e540d057446 (@keystone-6/core 8.1.0 batch).
+  - `keystone dev` serves Admin UI + GraphQL (/api/graphql) on one express
+    port (3000 in container, published on host ${PORT}).
+  - SQLite at /data/keystone-example.db on named volume (compose:
+    <project>_keystonejs-data); schema pushed and admin seeded at boot.
+  - Credentials: admin / Admin123! (identity field is User.name, so the login
+    identity is 'admin', not an email). Password pinned in
+    examples/usecase-roles/keystone.ts onConnect (upstream generated a random
+    password).
+  - No ORIGIN env needed: Keystone admin UI + API are same-origin (unlike
+    kener, there is no SvelteKit setup-complete flow).
+  - Subnet: 10.181.60.0/24 (default); per RUN_ID: 10.181.60-99.x, disjoint
+    from kener 10.181.20-59.x, beszel 10.180.183-252.x, swetrix 10.181.5.x.
+  - reset uses 'docker compose down -v'; it never removes the image and never
+    touches alevern/chromium-browser or chromium-ls* browser containers.
+  - seed: idempotent guard — skips cleanly if any data beyond the onConnect
+    admin exists. Dataset (small product team): roles Admin Role (all 7
+    permissions), Manager, Contributor (restricted: canCreateTodos +
+    canUseAdminUI only), Viewer (canUseAdminUI only); users admin, Priya
+    Nair, Marcus Webb, Elena Sato; 10 todos (3 Priya / 3 Marcus / 2 Elena /
+    2 admin; 2 complete, 1 private, 1 long-label). See tester-env-seed.json.
+  - seed/verify talk to the running app's GraphQL endpoint with an admin
+    session; verify exits non-zero with a compact failure list on drift.
+EOF
+}
+
+main() {
+    local cmd="${1:-help}"
+
+    for ((i=2; i<=$#; i++)); do
+        local arg="${!i}"
+        case "${arg}" in
+            --run-id)
+                local next=$((i+1))
+                if [[ ${next} -le $# ]]; then
+                    RUN_ID="${!next}"
+                    ((i++))
+                else
+                    echo "Error: --run-id requires a value"
+                    exit 1
+                fi
+                ;;
+            --port)
+                local next=$((i+1))
+                if [[ ${next} -le $# ]]; then
+                    PORT="${!next}"
+                    ((i++))
+                else
+                    echo "Error: --port requires a value"
+                    exit 1
+                fi
+                ;;
+            --help|-h)
+                cmd_help
+                exit 0
+                ;;
+            *)
+                echo "Unknown option: ${arg}"
+                cmd_help
+                exit 1
+                ;;
+        esac
+    done
+
+    refresh_names
+
+    case "${cmd}" in
+        deploy) cmd_deploy ;;
+        seed) cmd_seed ;;
+        verify) cmd_verify ;;
+        reset) cmd_reset ;;
+        stop) cmd_stop ;;
+        logs) cmd_logs ;;
+        status) cmd_status ;;
+        help|--help|-h) cmd_help ;;
+        *)
+            echo "Unknown command: ${cmd}"
+            cmd_help
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

@@ -50,7 +50,8 @@ export default withAuth(
           const sudoContext = context.sudo()
           if ((await sudoContext.db.User.count()) !== 0) return
 
-          const password = crypto.getRandomValues(new Uint8Array(16)).toHex()
+          // tester-env: pinned dev credentials (upstream generated a random password here)
+          const password = 'Admin123!'
           await sudoContext.db.User.createOne({
             data: {
               name: 'admin',

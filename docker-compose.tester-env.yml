@@ -1,0 +1,70 @@
+# =============================================================================
+# KeystoneJS (examples/usecase-roles) — tester-env deployment overlay (source
+# build). Used by ./tester-env (this prospect root). Not an upstream file.
+#
+# Env (set by ./tester-env):
+#   PORT             host port for the app (default 8111)
+#   IMAGE_NAME       image tag to build/track (default tester-env-keystonejs:dev)
+#   KEYSTONEJS_SUBNET compose network subnet (default 10.181.60.0/24)
+#   TESTER_ENV_PROJECT / TESTER_ENV_APP / TESTER_ENV_SCENARIO / TESTER_ENV_RUN_ID
+#                    ownership labels for scripts/docker-sandbox gc (same
+#                    scheme as apps/gitea: tester-env.project marks the resource
+#                    as owned; run_id is not applied to the image)
+#
+# Single container: Keystone serves Admin UI + GraphQL (/api/graphql) on one
+# express port in dev mode. SQLite DB lives at /data/keystone-example.db on a
+# named volume, so `docker compose down -v` is a deterministic reset (admin is
+# re-seeded by onConnect on the next boot). No ORIGIN env is needed: unlike
+# kener (SvelteKit setup-complete flow), Keystone has no absolute-origin
+# requirement; the admin UI and API are same-origin. No redis/postgres: the
+# example uses better-sqlite3 through the Prisma driver adapter.
+#
+# KEYSTONEJS_SUBNET: default Docker address pools are exhausted on this host.
+# kener owns 10.181.20-59.x (its runs), beszel 10.180.183-252.x, swetrix
+# 10.181.5.x; keystonejs takes 10.181.60.0/24 (runs: 60-99), disjoint from all.
+# =============================================================================
+
+x-tester-env-labels: &tester-env-labels
+  tester-env.project: ${TESTER_ENV_PROJECT:-tester-env}
+  tester-env.app: ${TESTER_ENV_APP:-keystonejs}
+  tester-env.scenario: ${TESTER_ENV_SCENARIO:-manual}
+
+x-tester-env-run-labels: &tester-env-run-labels
+  <<: *tester-env-labels
+  tester-env.run_id: ${TESTER_ENV_RUN_ID:-default}
+
+networks:
+  default:
+    labels: *tester-env-run-labels
+    ipam:
+      config:
+        - subnet: ${KEYSTONEJS_SUBNET:-10.181.60.0/24}
+
+services:
+  keystone:
+    build:
+      context: .
+      dockerfile: Dockerfile.tester-env
+      labels: *tester-env-labels
+    image: ${IMAGE_NAME:-tester-env-keystonejs:dev}
+    labels: *tester-env-run-labels
+    environment:
+      DATABASE_URL: file:/data/keystone-example.db
+      HOST: 0.0.0.0
+      PORT: "3000"
+    ports:
+      - "${PORT:-8111}:3000"
+    volumes:
+      - keystonejs-data:/data
+    healthcheck:
+      # Next dev compiles the signin page on first request; start_period covers
+      # keystone dev startup (artifact/prisma/admin-UI generation) + compile.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/signin').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 300s
+
+volumes:
+  keystonejs-data:
+    labels: *tester-env-run-labels
