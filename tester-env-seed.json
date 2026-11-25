@@ -23,6 +23,10 @@
       "status": "present",
       "evidence": "10 todos with fixed labels assigned across 4 users: Priya 3, Marcus 3, Elena 2, admin 2; verify counts via User.tasks."
     },
+    "todo-assignee-mapping": {
+      "status": "present",
+      "evidence": "cmd_seed pins each todo's assignee; t02 'Q2 Launch Plan review' is created with assignedTo Priya Nair and no other user holds it, so filtering Users by Tasks 'Is not one of' that todo must exclude exactly Priya Nair."
+    },
     "permission-checkbox-oracle": {
       "status": "present",
       "evidence": "4 roles give distinct on/off combos across the 7 permission checkboxes; verify asserts each role's full flag tuple and end-to-end restricted visibility."
